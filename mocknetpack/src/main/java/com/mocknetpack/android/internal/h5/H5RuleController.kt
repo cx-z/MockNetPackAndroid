@@ -10,10 +10,28 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.json.JSONArray
 
 /** The H5 projection stays in memory for a single confirmed capture window. */
 internal object H5RuleController {
     internal class Window(val generation: Long, val startedAt: Long)
+
+    /** Immutable hello state; reply generation never rereads a download's mutable state. */
+    internal class HandshakeState(
+        val window: Window?,
+        val pending: Boolean,
+        private val mockKeys: Set<String>,
+    ) {
+        /** Serializes the captured window, readiness and keys together with the page-owned token. */
+        fun reply(token: String?): JSONObject {
+            val result = JSONObject().put("limit", MockNetPack.BODY_LIMIT_BYTES).put("pending", pending)
+            window?.let {
+                result.put("token", checkNotNull(token)).put("startedAt", it.startedAt)
+                    .put("mockKeys", JSONArray(mockKeys))
+            }
+            return result
+        }
+    }
 
     private data class Target(val window: Window, val version: Int)
     private data class Projection(val version: Int, val rules: Map<String, JSONObject>)
@@ -28,7 +46,13 @@ internal object H5RuleController {
     private var interruptedAt = 0L
     private var pull: Job? = null
 
+    /** Enables page notifications; session synchronization is prepared before the first WebView. */
     fun install() = synchronized(lock) { installed = true }
+
+    /** Avoids initializing Android's page dispatcher before any WebView has opted in. */
+    private fun refreshInstalledPages() {
+        if (synchronized(lock) { installed }) H5WebViewCapture.refreshPages()
+    }
 
     /** Invalidates document tokens and outstanding sync results on stop or disconnect. */
     fun clear() {
@@ -37,15 +61,14 @@ internal object H5RuleController {
             interruptedAt = System.currentTimeMillis()
             invalidateLocked()
         }
-        H5WebViewCapture.refreshPages()
+        refreshInstalledPages()
     }
 
-    /** Schedules the SDK projection off the heartbeat coroutine. */
+    /** Prepares the active session's H5 projection without waiting for the first WebView. */
     fun sync(client: ConnectionClient, app: String, did: String, version: Int) {
         val capture = TrafficCaptureController.h5Window
         var changed = false
         synchronized(lock) {
-            if (!installed) return
             if (capture == null) {
                 changed = target != null
                 invalidateLocked()
@@ -74,7 +97,7 @@ internal object H5RuleController {
                 }
             }
         }
-        if (changed) H5WebViewCapture.refreshPages()
+        if (changed) refreshInstalledPages()
     }
 
     private fun invalidateLocked() {
@@ -104,7 +127,7 @@ internal object H5RuleController {
             retryAt = System.nanoTime() + if (supported == false) 60_000_000_000L else 10_000_000_000L
         }
         if (supported == false) SDKLogger.info("H5 unavailable: platform does not recognize Android WebView sources", category = "h5")
-        H5WebViewCapture.refreshPages()
+        refreshInstalledPages()
     }
 
     private fun parseProjection(json: JSONObject, expected: Int): Projection? {
@@ -151,6 +174,26 @@ internal object H5RuleController {
     fun window(): Window? {
         val generation = TrafficCaptureController.h5Window?.generation ?: return null
         return synchronized(lock) { target?.window?.takeIf { compatible && it.generation == generation } }
+    }
+
+    /** Reads all configuration fields used by hello under one lock and for one capture generation. */
+    fun handshakeState(): HandshakeState {
+        val generation = TrafficCaptureController.h5Window?.generation
+        return synchronized(lock) {
+            val current = target?.takeIf { it.window.generation == generation }
+            val active = current?.window?.takeIf { compatible }
+            HandshakeState(
+                active,
+                current != null && !compatible && pull != null,
+                if (active != null) projection?.rules?.keys?.toSet().orEmpty() else emptySet(),
+            )
+        }
+    }
+
+    /** Pending only denotes an in-flight compatibility download for the current capture generation. */
+    fun isPreparing(): Boolean {
+        val generation = TrafficCaptureController.h5Window?.generation ?: return false
+        return synchronized(lock) { target?.window?.generation == generation && !compatible && pull != null }
     }
 
     fun keys(window: Window): Set<String> = synchronized(lock) {

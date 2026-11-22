@@ -1,0 +1,744 @@
+--- a/README.md
++++ b/README.md
+@@ -108,7 +108,13 @@
+ 
+ In a Debug build, call `MockNetPack.installH5Capture(webView)` on the UI thread before the first load. The Gradle plugin can install the same hook at a configured WebView setup method through `mocknetpack { h5WebViewSetup = 'com.example.BrowserActivity#initWebView' }`.
+ 
+-The hook uses AndroidX WebKit document-start scripts and message listeners. It captures supported main-frame HTTP activity during an active session. Fetch and asynchronous XHR can use origin-scoped H5 Mock rules when the server advertises Android WebView support. Beacon, EventSource, navigation and resource events provide capture diagnostics.
++The hook uses the installed WebView provider's document-start scripts and origin-aware message listeners directly. It does not depend on or bundle AndroidX WebKit, so a host with no WebKit library or with WebKit 1.3.0 can keep its existing dependencies. It captures supported main-frame HTTP activity during an active session. Fetch and asynchronous XHR can use origin-scoped H5 Mock rules when the server advertises Android WebView support. Beacon, EventSource, navigation and resource events provide capture diagnostics.
++
++The provider must advertise `DOCUMENT_START_SCRIPT:1` and `WEB_MESSAGE_LISTENER`. The SDK resolves the boundary protocol in the **provider's class loader**, not the host's possibly older AndroidX boundary interfaces. An unsupported or incompatible provider is logged and left unmodified; there is no late `onPageFinished` injection presented as equivalent capture. Navigation diagnostics continue to delegate to the original WebViewClient; the business JSBridge and WebChromeClient remain intact.
++
++This adapter is SDK-owned compatibility code against the WebView support-library boundary protocol, rather than the public AndroidX API. Future provider changes require compatibility regression tests. SDK Kotlin API compatibility remains 1.8, with published baseline stdlib 1.8.10 / coroutines 1.6.4; local-AAR hosts should reuse their existing shared libraries and verify the SDK's camera/scanner dependencies separately.
++
++Compatibility tests live in `H5WebViewBridgeTest` and `H5WebViewBridgeDeviceTest`. The latter exercises the packaged scripts on a real WebView: document-start installation, real fetch body capture, fetch/XHR Mock, and preservation of business bridges/clients. Build the independent test APK once without the property and once with `-Pmocknetpack.testHostWebkit=1.3.0`; that property adds WebKit **only to the test APK**, never to SDK runtime dependencies. Run on a specifically selected emulator, not all connected devices. Device results describe the tested WebView provider, not all Android devices. Capture-session synchronization and pairing with the real server still need end-to-end acceptance; initial observations are retained within the documented bounds and require confirmation of the matching capture window.
+ 
+ H5 configuration is prepared as soon as an active capture session is confirmed, before the first WebView is installed. Initial fetch/XHR observations are retained for up to 10 seconds, with at most 24 contexts and 64 KiB per body. Initial hello shares this ten-second grace period; it is not retried after failure. Only observations started within the confirmed capture window are promoted. Requests still in flight when promoted keep their normal network lifetime. Normal-session sampling uses the negotiated body limit (currently 1 MiB).
+ 
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -3,15 +3,14 @@
+ # OkHttp 3.12.x 是最后一条支持 Android 4.x / minSdk 21 的主线（Java 8，Okio 1.x）；
+ # 4.x 起强制 Kotlin + Okio 2.x，且部分宿主仍锁定 3.x，故 SDK 降到 3.12.8 对齐。
+ okhttp = "3.12.8"
+-kotlin-stdlib = "1.9.24"
+-coroutines = "1.7.3"
++kotlin-stdlib = "1.8.10"
++coroutines = "1.6.4"
+ junit = "4.13.2"
+ mockwebserver = "3.12.8"
+ orgjson = "20240303"
+ camerax = "1.3.4"
+ mlkit-barcode = "17.3.0"
+ activity = "1.9.2"
+-webkit = "1.14.0"
+ 
+ [libraries]
+ okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+@@ -27,7 +26,6 @@
+ camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
+ mlkit-barcode = { group = "com.google.mlkit", name = "barcode-scanning", version.ref = "mlkit-barcode" }
+ activity = { group = "androidx.activity", name = "activity", version.ref = "activity" }
+-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
+ 
+ [plugins]
+ android-library = { id = "com.android.library", version.ref = "agp" }
+--- a/mocknetpack/build.gradle.kts
++++ b/mocknetpack/build.gradle.kts
+@@ -2,7 +2,7 @@
+     alias(libs.plugins.android.library)
+     // 发布方式：SDK 发布到 GitHub（cx-z/MockNetPackAndroid），接入方经
+     // JitPack 按 tag 解析对应版本的 SDK。
+-    // POM 携带完整传递依赖，包括 CameraX、ML Kit 和 WebKit。
++    // POM 携带扫码等运行依赖；H5直接使用系统WebView Provider，不引入AndroidX WebKit。
+     id("maven-publish")
+ }
+ 
+@@ -17,6 +17,9 @@
+     defaultConfig {
+         // 对齐宿主 minSdk 21（OkHttp 3.12.x 也是最后一条支持 API 21 的主线）。
+         minSdk = 21
++        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
++        testInstrumentationRunnerArguments["hostWebkit"] =
++            providers.gradleProperty("mocknetpack.testHostWebkit").getOrElse("absent")
+         consumerProguardFiles("consumer-rules.pro")
+     }
+ 
+@@ -64,9 +67,15 @@
+     implementation(libs.mlkit.barcode)
+     // 扫码界面基类 ComponentActivity（CameraX bindToLifecycle 需要 LifecycleOwner）。
+     implementation(libs.activity)
+-    // 文档开始注入与 WebView 双向消息。1.14 保留 minSdk 21。
+-    implementation(libs.webkit)
+     testImplementation(libs.junit)
++    androidTestImplementation("androidx.test:runner:1.5.2")
++    androidTestImplementation("androidx.test.ext:junit:1.1.5")
++    androidTestImplementation(libs.mockwebserver)
++    // Test APK only: verify an old host without adding WebKit to the runtime SDK publication.
++    providers.gradleProperty("mocknetpack.testHostWebkit").orNull?.let { version ->
++        require(version == "1.3.0") { "Compatibility fixture must use WebKit 1.3.0" }
++        androidTestImplementation("androidx.webkit:webkit:$version")
++    }
+     // MockServer 桩（注册/心跳/上传/规则拉取契约验证）。
+     testImplementation(libs.mockwebserver)
+     // Dispatchers.Main 在 JVM 单测可用（回调主线程派发验证）。
+@@ -80,3 +89,10 @@
+     compilerOptions.apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_1_8)
+     compilerOptions.freeCompilerArgs.add("-Xmetadata-version=1.9.0")
+ }
++
++// The standalone test APK uses merged Kotlin 1.8+ stdlib classes from CameraX.
++// Exclude obsolete split jars pulled by the old coroutine baseline, only in instrumentation tests.
++configurations.matching { it.name.contains("AndroidTest") }.configureEach {
++    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
++    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
++}
+--- a/mocknetpack/src/main/java/com/mocknetpack/android/internal/h5/H5Page.kt
++++ b/mocknetpack/src/main/java/com/mocknetpack/android/internal/h5/H5Page.kt
+@@ -1,7 +1,6 @@
+ package com.mocknetpack.android.internal.h5
+ 
+ import android.os.SystemClock
+-import androidx.webkit.JavaScriptReplyProxy
+ import org.json.JSONObject
+ import java.util.UUID
+ 
+@@ -9,7 +8,7 @@
+ internal class H5Page(
+     val document: String,
+     val sourceOrigin: String,
+-    val proxy: JavaScriptReplyProxy,
++    val proxy: H5WebViewBridge.Reply,
+ ) {
+     data class Receipt(
+         val requestID: Int,
+--- /dev/null
++++ b/mocknetpack/src/main/java/com/mocknetpack/android/internal/h5/H5WebViewBridge.kt
+@@ -0,0 +1,177 @@
++package com.mocknetpack.android.internal.h5
++
++import android.net.Uri
++import android.os.Build
++import android.webkit.WebView
++import android.webkit.WebViewClient
++import java.lang.reflect.InvocationHandler
++import java.lang.reflect.InvocationTargetException
++import java.lang.reflect.Method
++import java.util.concurrent.Callable
++
++/**
++ * The WebView APK owns document-start injection, independently of AndroidX WebKit in the host.
++ * Use its versioned support-library boundary protocol without shipping AndroidX or boundary classes.
++ * Protocol reference: AndroidX WebKit 1.14 WebViewGlueCommunicator / WebViewProviderAdapter.
++ */
++internal object H5WebViewBridge {
++    private const val BOUNDARY = "org.chromium.support_lib_boundary."
++    private const val GLUE = "org.chromium.support_lib_glue.SupportLibReflectionUtil"
++    private const val DOCUMENT_START = "DOCUMENT_START_SCRIPT:1"
++    private const val MESSAGE_LISTENER = "WEB_MESSAGE_LISTENER"
++    private const val GET_CLIENT = "GET_WEB_VIEW_CLIENT"
++    private const val BRIDGE = "__mockNetPackAndroidHTTP"
++    private val origins = arrayOf("*")
++
++    fun interface Reply {
++        fun postMessage(message: String)
++    }
++
++    fun interface Script {
++        fun remove()
++    }
++
++    fun interface Listener {
++        fun onMessage(view: WebView, message: String, origin: Uri, reply: Reply)
++    }
++
++    /** Resolves Methods in the provider's ClassLoader, never the host's older boundary interfaces. */
++    internal class Boundary(private val loader: ClassLoader) {
++        private val methods = HashMap<String, Method>()
++
++        fun method(type: String, name: String, vararg parameters: Class<*>): Method {
++            val key = "$type.$name(${parameters.joinToString { it.name }})"
++            return methods.getOrPut(key) {
++                Class.forName("$BOUNDARY${type}BoundaryInterface", false, loader).getMethod(name, *parameters)
++            }
++        }
++
++        fun call(handler: InvocationHandler, method: Method, vararg args: Any?): Any? = try {
++            handler.invoke(null, method, args)
++        } catch (error: InvocationTargetException) {
++            throw error.targetException
++        }
++    }
++
++    internal class Provider(
++        private val api: Boundary,
++        private val factory: InvocationHandler,
++        private val features: Set<String>,
++    ) {
++        fun supports(feature: String): Boolean = feature in features ||
++            ((Build.TYPE == "eng" || Build.TYPE == "userdebug") && "$feature:dev" in features)
++
++        fun requireCaptureSupport() {
++            check(supports(DOCUMENT_START) && supports(MESSAGE_LISTENER)) {
++                "WebView provider lacks document-start script or the message listener"
++            }
++            // Validate the entire protocol before installing anything into a business WebView.
++            api.method("WebViewProviderFactory", "createWebView", WebView::class.java)
++            api.method("WebViewProvider", "addWebMessageListener", String::class.java, Array<String>::class.java, InvocationHandler::class.java)
++            api.method("WebViewProvider", "removeWebMessageListener", String::class.java)
++            api.method("WebViewProvider", "addDocumentStartJavaScript", String::class.java, Array<String>::class.java)
++            api.method("ScriptHandler", "remove")
++            api.method("WebMessage", "getData")
++            api.method("JsReplyProxy", "postMessage", String::class.java)
++            api.method("JsReplyProxy", "getOrCreatePeer", Callable::class.java)
++        }
++
++        fun install(view: WebView, source: String, listener: Listener): Installation {
++            requireCaptureSupport()
++            val create = api.method("WebViewProviderFactory", "createWebView", WebView::class.java)
++            val viewProvider = api.call(factory, create, view) as InvocationHandler
++            val add = api.method("WebViewProvider", "addWebMessageListener", String::class.java, Array<String>::class.java, InvocationHandler::class.java)
++            api.call(viewProvider, add, BRIDGE, origins, messageListener(listener))
++            try {
++                val addScript = api.method("WebViewProvider", "addDocumentStartJavaScript", String::class.java, Array<String>::class.java)
++                val script = api.call(viewProvider, addScript, source, origins) as InvocationHandler
++                return Installation(api, viewProvider, Script {
++                    api.call(script, api.method("ScriptHandler", "remove"))
++                }, supports(GET_CLIENT))
++            } catch (error: Throwable) {
++                // Roll back a partial install, including linkage failures in incompatible providers.
++                runCatching { removeListener(api, viewProvider) }
++                throw error
++            }
++        }
++
++        internal fun messageListener(listener: Listener): InvocationHandler = InvocationHandler { _, method, args ->
++            when (method.name) {
++                // Only advertise String messages. The provider must not send ArrayBuffer payloads.
++                "getSupportedFeatures" -> arrayOf(MESSAGE_LISTENER)
++                "onPostMessage" -> {
++                    try {
++                        val values = requireNotNull(args)
++                        val origin = values[2] as Uri
++                        if (values[3] == true && (origin.scheme == "http" || origin.scheme == "https")) {
++                            val message = values[1] as InvocationHandler
++                            val text = api.call(message, api.method("WebMessage", "getData")) as? String
++                            if (text != null && text.length <= H5BridgeTransport.MAX_ENVELOPE) {
++                                listener.onMessage(values[0] as WebView, text, origin, reply(values[4] as InvocationHandler))
++                            }
++                        }
++                    } catch (_: Exception) {
++                        // Ignore malformed/page-expired messages without breaking the business page.
++                    } catch (_: LinkageError) {
++                        // A provider may have an incomplete implementation despite its feature flags.
++                    }
++                    null
++                }
++                else -> throw UnsupportedOperationException("Unknown WebView listener method: ${method.name}")
++            }
++        }
++
++        internal fun reply(handler: InvocationHandler): Reply {
++            // The peer belongs to this SDK's uniquely named JS object, not other business bridges.
++            // Preserve frame identity even when Chromium creates a new InvocationHandler per message.
++            val peer = api.method("JsReplyProxy", "getOrCreatePeer", Callable::class.java)
++            return api.call(handler, peer, Callable {
++                Reply { text -> api.call(handler, api.method("JsReplyProxy", "postMessage", String::class.java), text) }
++            }) as Reply
++        }
++    }
++
++    internal class Installation(
++        private val api: Boundary,
++        private val viewProvider: InvocationHandler,
++        private val script: Script,
++        private val supportsGetClient: Boolean,
++    ) {
++        fun client(view: WebView): WebViewClient? = when {
++            Build.VERSION.SDK_INT >= 26 -> view.webViewClient
++            supportsGetClient -> api.call(viewProvider, api.method("WebViewProvider", "getWebViewClient")) as? WebViewClient
++            else -> null
++        }
++
++        fun remove() {
++            try {
++                script.remove()
++            } finally {
++                removeListener(api, viewProvider)
++            }
++        }
++    }
++
++    fun provider(): Provider {
++        val loader = if (Build.VERSION.SDK_INT >= 28) {
++            WebView.getWebViewClassLoader()
++        } else {
++            // Same pre-28 entry point used by AndroidX WebKit; unavailable access fails installation.
++            val method = WebView::class.java.getDeclaredMethod("getFactory").apply { isAccessible = true }
++            requireNotNull(method.invoke(null)?.javaClass?.classLoader)
++        }
++        val glue = Class.forName(GLUE, false, loader)
++        val factory = glue.getDeclaredMethod("createWebViewProviderFactory").invoke(null) as InvocationHandler
++        return connect(loader, factory)
++    }
++
++    internal fun connect(loader: ClassLoader, factory: InvocationHandler): Provider {
++        val api = Boundary(loader)
++        val features = api.call(factory, api.method("WebViewProviderFactory", "getSupportedFeatures")) as Array<*>
++        return Provider(api, factory, features.filterIsInstance<String>().toSet())
++    }
++
++    private fun removeListener(api: Boundary, viewProvider: InvocationHandler) {
++        api.call(viewProvider, api.method("WebViewProvider", "removeWebMessageListener", String::class.java), BRIDGE)
++    }
++}
+--- a/mocknetpack/src/main/java/com/mocknetpack/android/internal/h5/H5WebViewCapture.kt
++++ b/mocknetpack/src/main/java/com/mocknetpack/android/internal/h5/H5WebViewCapture.kt
+@@ -3,10 +3,6 @@
+ import android.os.Handler
+ import android.os.Looper
+ import android.webkit.WebView
+-import androidx.webkit.JavaScriptReplyProxy
+-import androidx.webkit.ScriptHandler
+-import androidx.webkit.WebViewCompat
+-import androidx.webkit.WebViewFeature
+ import com.mocknetpack.android.R
+ import com.mocknetpack.android.TrafficEntry
+ import com.mocknetpack.android.internal.capture.TrafficCaptureController
+@@ -23,14 +19,12 @@
+ 
+ /** Registers the document-start script and validates messages from opted-in WebViews. */
+ internal object H5WebViewCapture {
+-    private const val BRIDGE = "__mockNetPackAndroidHTTP"
+-    private val origins = setOf("*")
+     private val documentID = Regex("^[0-9a-f]{32}$")
+     private val main by lazy { Handler(Looper.getMainLooper()) }
+     @OptIn(ExperimentalCoroutinesApi::class)
+     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+ 
+-    private class Installation(val credential: String, val script: ScriptHandler) {
++    private class Installation(val credential: String, val bridge: H5WebViewBridge.Installation) {
+         var page: H5Page? = null
+         var navigation: H5NavigationClient? = null
+         val departedDocuments = ArrayDeque<String>()
+@@ -57,55 +51,42 @@
+             log("H5 installation unavailable: ${error.javaClass.simpleName}")
+         } catch (error: java.io.IOException) {
+             log("H5 script unavailable: ${error.javaClass.simpleName}")
++        } catch (error: ReflectiveOperationException) {
++            log("H5 provider protocol unavailable: ${error.javaClass.simpleName}")
++        } catch (error: LinkageError) {
++            log("H5 provider linkage unavailable: ${error.javaClass.simpleName}")
+         }
+     }
+ 
+     private fun register(view: WebView): Installation? {
+-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) ||
+-            !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+-        ) {
+-            log("H5 not installed: WebView provider lacks document-start script or the message listener")
+-            return null
+-        }
+-
+         val credential = UUID.randomUUID().toString()
+         val script = scriptSource ?: listOf("bridge", "capture", "mock", "diagnostics")
+             .joinToString("\n") { name ->
+                 view.context.assets.open("mocknetpack/http-$name.js").bufferedReader().use { it.readText() }
+             }.also { scriptSource = it }
+ 
+-        WebViewCompat.addWebMessageListener(view, BRIDGE, origins) { sender, message, origin, mainFrame, proxy ->
+-            if (!mainFrame || (origin.scheme != "http" && origin.scheme != "https")) return@addWebMessageListener
+-            if (message.type != androidx.webkit.WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+-            val raw = message.data ?: return@addWebMessageListener
+-            if (raw.length > H5BridgeTransport.MAX_ENVELOPE) return@addWebMessageListener
++        val bridge = H5WebViewBridge.provider().install(
++            view, script.replace("__MNP_BRIDGE_CREDENTIAL__", credential),
++        ) { sender, raw, origin, proxy ->
+             try {
+                 receive(sender, JSONObject(raw), origin.toString(), proxy)
+             } catch (_: Exception) {
+                 // A malformed message or a document lost during a reply cannot change page behavior.
+             }
+         }
+-        try {
+-            val handle = WebViewCompat.addDocumentStartJavaScript(
+-                view, script.replace("__MNP_BRIDGE_CREDENTIAL__", credential), origins,
+-            )
+-            return Installation(credential, handle).also {
+-                view.setTag(R.id.mocknetpack_h5_installation, it)
+-                views.add(view)
+-                H5RuleController.install()
+-            }
+-        } catch (error: RuntimeException) {
+-            WebViewCompat.removeWebMessageListener(view, BRIDGE)
+-            throw error
++        return Installation(credential, bridge).also {
++            view.setTag(R.id.mocknetpack_h5_installation, it)
++            views.add(view)
++            H5RuleController.install()
+         }
+     }
+ 
+     private fun installNavigation(view: WebView, installation: Installation) {
+-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_VIEW_CLIENT)) {
++        val original = installation.bridge.client(view)
++        if (original == null) {
+             log("H5 navigation callbacks unavailable on this WebView provider")
+             return
+         }
+-        val original = WebViewCompat.getWebViewClient(view)
+         if (original === installation.navigation) return
+         val capture = H5NavigationCapture(main)
+         val client = H5NavigationClient(original, capture) {
+@@ -126,12 +107,11 @@
+                 page.proxy.postMessage(JSONObject().put("document", page.document).put("disable", true).toString())
+             }
+         }
+-        runCatching { installation.script.remove() }
+-        runCatching { WebViewCompat.removeWebMessageListener(view, BRIDGE) }
++        runCatching { installation.bridge.remove() }
+         val navigation = installation.navigation ?: return
+         navigation.capture.clear()
+         runCatching {
+-            if (WebViewCompat.getWebViewClient(view) === navigation) view.webViewClient = navigation.original
++            if (installation.bridge.client(view) === navigation) view.webViewClient = navigation.original
+         }
+     }
+ 
+@@ -150,7 +130,7 @@
+     }
+ 
+     /** Validates page identity and reserves capacity before consuming sample identities. */
+-    private fun receive(view: WebView, message: JSONObject, origin: String, proxy: JavaScriptReplyProxy) {
++    private fun receive(view: WebView, message: JSONObject, origin: String, proxy: H5WebViewBridge.Reply) {
+         val installation = installation(view) ?: return
+         val document = message.optString("document")
+         val kind = message.optString("kind")
+@@ -202,7 +182,7 @@
+         installation: Installation,
+         document: String,
+         origin: String,
+-        proxy: JavaScriptReplyProxy,
++        proxy: H5WebViewBridge.Reply,
+         rpc: Long,
+         readiness: H5RuleController.HandshakeState,
+         restored: Boolean,
+--- /dev/null
++++ b/mocknetpack/src/androidTest/java/com/mocknetpack/android/internal/h5/H5WebViewBridgeDeviceTest.kt
+@@ -0,0 +1,170 @@
++package com.mocknetpack.android.internal.h5
++
++import android.annotation.SuppressLint
++import android.webkit.JavascriptInterface
++import android.webkit.WebChromeClient
++import android.webkit.WebView
++import android.webkit.WebViewClient
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import okhttp3.mockwebserver.Dispatcher
++import okhttp3.mockwebserver.MockResponse
++import okhttp3.mockwebserver.MockWebServer
++import okhttp3.mockwebserver.RecordedRequest
++import org.json.JSONArray
++import org.json.JSONObject
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++import java.util.concurrent.atomic.AtomicReference
++
++/** Real Chromium verification; run once without WebKit and once with testHostWebkit=1.3.0. */
++@RunWith(AndroidJUnit4::class)
++class H5WebViewBridgeDeviceTest {
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++
++    class BusinessBridge {
++        val result = AtomicReference<String>()
++        val finished = CountDownLatch(1)
++        @JavascriptInterface fun complete(value: String) { result.set(value); finished.countDown() }
++    }
++
++    @Test @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
++    fun documentStartCaptureAndAsyncMockPreserveBusinessWebView() {
++        val expected = InstrumentationRegistry.getArguments().getString("hostWebkit", "absent")
++        val hostHasWebkit = runCatching { Class.forName("androidx.webkit.WebViewCompat") }.isSuccess
++        assertEquals(expected != "absent", hostHasWebkit)
++        if (expected == "1.3.0") {
++            assertFalse(runCatching { Class.forName("androidx.webkit.ScriptHandler") }.isSuccess)
++        }
++        val server = MockWebServer()
++        val realRequests = AtomicInteger()
++        val mockRequests = AtomicInteger()
++        server.setDispatcher(object : Dispatcher() {
++            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
++                "/page" -> MockResponse().setHeader("Content-Type", "text/html").setBody("""
++                    <html><head><script>
++                    window.hooksAtFirstScript = typeof __mockNetPackRefreshHTTP === 'function';
++                    </script></head><body>SDK compatibility test</body></html>
++                """.trimIndent())
++                "/real" -> { realRequests.incrementAndGet(); MockResponse().setBody("real-response") }
++                "/mock" -> { mockRequests.incrementAndGet(); MockResponse().setBody("unexpected-network") }
++                else -> MockResponse().setResponseCode(404)
++            }
++        })
++        server.start()
++        val business = BusinessBridge()
++        val loaded = CountDownLatch(1)
++        val original = object : WebViewClient() {
++            override fun onPageFinished(view: WebView, url: String?) { loaded.countDown() }
++        }
++        val chrome = WebChromeClient()
++        val hello = CountDownLatch(1)
++        val samples = CountDownLatch(3) // real fetch plus mocked fetch and asynchronous XHR
++        val documents = HashSet<String>()
++        val mockCalls = AtomicInteger()
++        val realSample = AtomicReference<String>()
++        var view: WebView? = null
++        var installed: H5WebViewBridge.Installation? = null
++        val failure = AtomicReference<Throwable>()
++        val origin = server.url("/").toString().removeSuffix("/")
++        try {
++            instrumentation.runOnMainSync {
++                try {
++                    val web = WebView(instrumentation.targetContext)
++                    view = web
++                    web.settings.javaScriptEnabled = true
++                    web.webViewClient = original
++                    web.webChromeClient = chrome
++                    web.addJavascriptInterface(business, "businessApi")
++                    val source = listOf("bridge", "capture", "mock", "diagnostics").joinToString("\n") { name ->
++                        web.context.assets.open("mocknetpack/http-$name.js").bufferedReader().use { it.readText() }
++                    }.replace("__MNP_BRIDGE_CREDENTIAL__", "device-test")
++                    installed = H5WebViewBridge.provider().install(web, source) { _, raw, _, reply ->
++                        try {
++                            val message = JSONObject(raw)
++                            val kind = message.getString("kind")
++                            val value: JSONObject? = when (kind) {
++                                "hello" -> {
++                                    documents.add(message.getString("document"))
++                                    hello.countDown()
++                                    JSONObject().put("limit", 1024 * 1024).put("token", "test-window")
++                                        .put("startedAt", System.currentTimeMillis() - 1000)
++                                        .put("mockKeys", JSONArray().put("GET $origin/mock"))
++                                }
++                                "mock" -> {
++                                    mockCalls.incrementAndGet()
++                                    JSONObject().put("receipt", "receipt-${message.getInt("id")}")
++                                        .put("ruleId", "test-rule").put("status", 200).put("delayMs", 0)
++                                        .put("headers", JSONObject().put("content-type", "text/plain"))
++                                        .put("body", "mocked-response")
++                                }
++                                "record", "mockHit" -> {
++                                    val payload = message.optString("payload")
++                                    if (payload.contains("$origin/real")) {
++                                        realSample.set(payload)
++                                        samples.countDown()
++                                    } else if (kind == "mockHit") samples.countDown()
++                                    JSONObject().put("accepted", true)
++                                }
++                                else -> null
++                            }
++                            reply.postMessage(JSONObject().put("document", message.getString("document"))
++                                .put("rpc", message.getLong("rpc")).put("value", value ?: JSONObject.NULL).toString())
++                        } catch (error: Throwable) { failure.compareAndSet(null, error) }
++                    }
++                    assertSame(original, installed!!.client(web))
++                    assertSame(chrome, web.webChromeClient)
++                    web.loadUrl(server.url("/page").toString())
++                } catch (error: Throwable) { failure.set(error); hello.countDown() }
++            }
++            assertTrue("No document-start handshake: ${failure.get()}", hello.await(15, TimeUnit.SECONDS))
++            failure.get()?.let { throw AssertionError("Provider installation failed", it) }
++            assertTrue("Business page did not finish loading", loaded.await(15, TimeUnit.SECONDS))
++            instrumentation.runOnMainSync {
++                // Reply callbacks already posted before this task: the page handshake is complete.
++                view!!.evaluateJavascript("""
++                    (async () => {
++                      try {
++                        await new Promise(resolve => setTimeout(resolve, 100));
++                        const real = await (await fetch('/real')).text();
++                        const mock = await (await fetch('/mock')).text();
++                        const xhr = await new Promise((resolve, reject) => {
++                          const r = new XMLHttpRequest(); r.open('GET', '/mock', true);
++                          r.onload = () => resolve(r.responseText); r.onerror = reject; r.send();
++                        });
++                        businessApi.complete(JSON.stringify([hooksAtFirstScript, real, mock, xhr]));
++                      } catch (error) { businessApi.complete(String(error)); }
++                    })();
++                """.trimIndent(), null)
++            }
++            assertTrue("Business requests did not finish", business.finished.await(15, TimeUnit.SECONDS))
++            assertEquals("[true,\"real-response\",\"mocked-response\",\"mocked-response\"]", business.result.get())
++            assertTrue("Capture/Mock samples missing: ${failure.get()}", samples.await(10, TimeUnit.SECONDS))
++            failure.get()?.let { throw AssertionError("Message callback failed", it) }
++            assertTrue(realSample.get().contains("real-response"))
++            assertEquals(1, realRequests.get())
++            assertEquals(0, mockRequests.get())
++            assertEquals(2, mockCalls.get())
++            instrumentation.runOnMainSync {
++                assertEquals(1, documents.size)
++                assertSame(original, view!!.webViewClient)
++                assertSame(chrome, view!!.webChromeClient)
++                installed!!.remove()
++                installed = null
++                view!!.evaluateJavascript("""
++                    businessApi.complete('ready');
++                """.trimIndent(), null)
++            }
++        } finally {
++            instrumentation.runOnMainSync {
++                runCatching { installed?.remove() }
++                view?.destroy()
++            }
++            server.shutdown()
++        }
++    }
++}
+--- /dev/null
++++ b/mocknetpack/src/test/java/com/mocknetpack/android/internal/h5/H5WebViewBridgeTest.kt
+@@ -0,0 +1,108 @@
++package com.mocknetpack.android.internal.h5
++
++import org.junit.Assert.*
++import org.junit.Test
++import java.lang.reflect.InvocationHandler
++import java.util.concurrent.Callable
++
++class H5WebViewBridgeTest {
++    private val loader = javaClass.classLoader!!
++    private val features = arrayOf("DOCUMENT_START_SCRIPT:1", "WEB_MESSAGE_LISTENER")
++
++    private fun provider(flags: Array<String> = features): H5WebViewBridge.Provider =
++        H5WebViewBridge.connect(loader, InvocationHandler { _, method, _ ->
++            check(method.name == "getSupportedFeatures")
++            flags
++        })
++
++    @Test fun completeProviderWorksWithoutAnyAndroidxWebkitClasses() {
++        assertThrows(ClassNotFoundException::class.java) { loader.loadClass("androidx.webkit.WebViewCompat") }
++        provider().requireCaptureSupport()
++    }
++
++    @Test fun missingDocumentStartIsRejectedInsteadOfLateInjection() {
++        val error = assertThrows(IllegalStateException::class.java) {
++            provider(arrayOf("WEB_MESSAGE_LISTENER")).requireCaptureSupport()
++        }
++        assertTrue(error.message!!.contains("document-start"))
++    }
++
++    @Test fun unversionedDocumentStartFeatureIsNotAccepted() {
++        assertThrows(IllegalStateException::class.java) {
++            provider(arrayOf("DOCUMENT_START_SCRIPT", "WEB_MESSAGE_LISTENER")).requireCaptureSupport()
++        }
++    }
++
++    @Test fun missingMessageListenerIsRejected() {
++        assertThrows(IllegalStateException::class.java) {
++            provider(arrayOf("DOCUMENT_START_SCRIPT:1")).requireCaptureSupport()
++        }
++    }
++
++    @Test fun methodsAreLoadedFromTheProviderInsteadOfHostInterfaces() {
++        val isolated = object : ClassLoader(loader) {
++            override fun loadClass(name: String, resolve: Boolean): Class<*> {
++                if (!name.startsWith("org.chromium.support_lib_boundary.")) return super.loadClass(name, resolve)
++                synchronized(this) {
++                    val loaded = findLoadedClass(name) ?: run {
++                        val bytes = loader.getResourceAsStream(name.replace('.', '/') + ".class")!!.use { it.readBytes() }
++                        defineClass(name, bytes, 0, bytes.size)
++                    }
++                    if (resolve) resolveClass(loaded)
++                    return loaded
++                }
++            }
++        }
++        val boundary = H5WebViewBridge.Boundary(isolated)
++        val method = boundary.method("WebViewProviderFactory", "getSupportedFeatures")
++        assertSame(isolated, method.declaringClass.classLoader)
++        val handler = InvocationHandler { _, called, _ ->
++            assertSame(isolated, called.declaringClass.classLoader)
++            features
++        }
++        H5WebViewBridge.connect(isolated, handler).requireCaptureSupport()
++    }
++
++    @Test fun providerWithMissingProtocolClassFailsBeforeInstallingAnything() {
++        val partial = object : ClassLoader(loader) {
++            override fun loadClass(name: String, resolve: Boolean): Class<*> {
++                if (name.endsWith("ScriptHandlerBoundaryInterface")) throw ClassNotFoundException(name)
++                return super.loadClass(name, resolve)
++            }
++        }
++        val handler = InvocationHandler { _, _, _ -> features }
++        assertThrows(ClassNotFoundException::class.java) {
++            H5WebViewBridge.connect(partial, handler).requireCaptureSupport()
++        }
++    }
++
++    @Test fun listenerAdvertisesOnlyStringPayloads() {
++        val listener = provider().messageListener { _, _, _, _ -> fail("No page message expected") }
++        val method = Runnable::class.java.getMethod("run")
++        assertThrows(UnsupportedOperationException::class.java) { listener.invoke(null, method, null) }
++        val supported = FakeFeatures::class.java.getMethod("getSupportedFeatures")
++        assertArrayEquals(arrayOf("WEB_MESSAGE_LISTENER"), listener.invoke(null, supported, null) as Array<*>)
++    }
++
++    @Test fun repeatedHandlersForOneFrameKeepTheirReplyIdentity() {
++        var peer: Any? = null
++        val posted = ArrayList<String>()
++        fun handler() = InvocationHandler { _, method, args ->
++            when (method.name) {
++                "getOrCreatePeer" -> peer ?: (args!![0] as Callable<*>).call()!!.also { peer = it }
++                "postMessage" -> { posted.add(args!![0] as String); null }
++                else -> error(method.name)
++            }
++        }
++        val connection = provider()
++        val first = connection.reply(handler())
++        val second = connection.reply(handler())
++        assertSame(first, second)
++        second.postMessage("document-scoped reply")
++        assertEquals(listOf("document-scoped reply"), posted)
++        peer = null
++        assertNotSame(first, connection.reply(handler()))
++    }
++
++    interface FakeFeatures { fun getSupportedFeatures(): Array<String> }
++}
+--- /dev/null
++++ b/mocknetpack/src/test/java/org/chromium/support_lib_boundary/ProviderBoundaryFixtures.kt
+@@ -0,0 +1,32 @@
++package org.chromium.support_lib_boundary
++
++import android.webkit.WebView
++import android.webkit.WebViewClient
++import java.lang.reflect.InvocationHandler
++import java.util.concurrent.Callable
++
++// Test-only provider protocol. No boundary interfaces are shipped in the runtime AAR.
++interface WebViewProviderFactoryBoundaryInterface {
++    fun getSupportedFeatures(): Array<String>
++    fun createWebView(view: WebView): InvocationHandler
++}
++
++interface WebViewProviderBoundaryInterface {
++    fun addWebMessageListener(name: String, origins: Array<String>, listener: InvocationHandler)
++    fun removeWebMessageListener(name: String)
++    fun addDocumentStartJavaScript(script: String, origins: Array<String>): InvocationHandler
++    fun getWebViewClient(): WebViewClient
++}
++
++interface WebMessageBoundaryInterface {
++    fun getData(): String?
++}
++
++interface JsReplyProxyBoundaryInterface {
++    fun postMessage(message: String)
++    fun getOrCreatePeer(factory: Callable<Any>): Any
++}
++
++interface ScriptHandlerBoundaryInterface {
++    fun remove()
++}

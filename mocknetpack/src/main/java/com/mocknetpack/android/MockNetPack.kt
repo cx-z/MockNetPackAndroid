@@ -38,7 +38,7 @@ object MockNetPack {
 
     /// SDK 版本号（发布版本；接入方通过 GitHub/JitPack 按版本号集成）。
     /// 与 `gradle.properties` 的 version 及插件版本保持一致。
-    const val VERSION = "1.1.0"
+    const val VERSION = "1.1.1"
 
     /// SDK 自身请求的跳过标记 header（对齐 iOS X-MockNetPack-Skip）。
     const val SKIP_HEADER = "X-MockNetPack-Skip"

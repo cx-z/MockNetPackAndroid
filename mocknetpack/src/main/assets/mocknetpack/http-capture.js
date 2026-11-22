@@ -15,11 +15,36 @@
   let nextID = 0;
   let readers = 0;
   let navigationReported = false;
+  // 首次握手最多暂存 24 条、10 秒；每份正文最多 64 KiB，避免积压数十 MiB。
+  let startup = { limit: 64 * 1024, mockKeys: new Set(), deadline: Date.now() + 10000 };
+  const startupTimer = setTimeout(discardStartup, 10000);
+
+  // 停采、离页、握手失败或超时都释放初始样本，不归入以后的会话。
+  function discardStartup() {
+    const previous = startup;
+    startup = undefined;
+    clearTimeout(startupTimer);
+    for (const request of requests) if (request.state === previous) retire(request);
+  }
+
+  // 只晋升当前已确认会话起点之后的样本，不重发业务请求，也不追溯执行 Mock。
+  function promoteStartup() {
+    if (!startup) return;
+    for (const request of requests) {
+      if (request.state !== startup) continue;
+      if (request.timestamp < state.startedAt) { retire(request); continue; }
+      request.state = state;
+      if (request.sample) submitRequest(request, request.sample);
+      else request.deadline = undefined; // 已确认的在途网络请求沿用原有超时，不受握手暂存期限限制。
+    }
+    discardStartup();
+  }
 
   // 页面收回令牌后立即释放 SDK 自己的监听器、reader 和引用。
   function clearState() {
     state = undefined;
-    for (const request of requests) retire(request);
+    clearSampleQueue();
+    for (const request of requests) if (request.state !== startup) retire(request);
   }
 
   // 每次只接受最新握手响应。请求不等待页面初始化或会话更新。
@@ -29,6 +54,7 @@
     try {
       postBridge("hello", { restored }).then(reply => {
         if (current !== revision || !reply?.limit) return;
+        if (startup && Date.now() >= startup.deadline) discardStartup();
         installed = true;
         if (reply.token) {
           if (state?.token === reply.token) {
@@ -38,14 +64,16 @@
           clearState();
           state = { limit: reply.limit, token: reply.token, startedAt: reply.startedAt,
             mockKeys: new Set(reply.mockKeys || []) };
+          promoteStartup();
           resumeResourceCapture();
           reportNavigationWhenReady();
         } else {
           clearState();
+          if (!reply.pending) discardStartup();
           earlyResourceEvents.length = 0;
         }
-      }).catch(() => {});
-    } catch (_) {}
+      }).catch(() => { if (current === revision) discardStartup(); });
+    } catch (_) { discardStartup(); }
   }
 
   // Native 只通知对应文档重查状态，页面切换时取消旧文档采样。
@@ -55,6 +83,7 @@
   addEventListener("pagehide", () => {
     revision++;
     departingState = state;
+    discardStartup();
     clearState();
   });
   addEventListener("pageshow", event => { if (event.persisted) refresh(true); });
@@ -239,9 +268,10 @@
 
   // 只为活跃代次、HTTP URL 和有空余采样预算的调用创建上下文。
   function begin(current, source, method, url, headers, timestamp, started) {
-    if (state !== current || requests.size >= 24) return;
+    if ((state !== current && startup !== current) || requests.size >= 24) return;
     const request = { state: current, source, method, url: url.href, requestHeaders: headers,
-      limit: current.limit, timestamp, started, id: ++nextID };
+      limit: current.limit, deadline: current === startup ? startup.deadline : undefined,
+      timestamp, started, id: ++nextID };
     requests.add(request);
     request.expiry = setTimeout(() => retire(request), 120000);
     return request;
@@ -261,17 +291,27 @@
     request.finished = true;
     request.removeListeners?.();
     Promise.all([request.body, fields.responseBody]).then(([requestBody, responseBody]) => {
-      if (!requests.has(request) || state !== request.state) return;
-      return postSample(request.state, request.id, {
+      if (!requests.has(request)) return;
+      const sample = {
         source: request.source, method: request.method, url: request.url,
         timestamp: request.timestamp, durationMs, requestHeaders: request.requestHeaders,
         ...fields, requestBody, responseBody
-      });
-    }).catch(() => {}).finally(() => retire(request));
+      };
+      if (startup && request.state === startup) request.sample = sample;
+      else submitRequest(request, sample);
+    }).catch(() => retire(request));
+  }
+
+  // 提交已确认代次的终态，所有出口释放正文引用和采样预算。
+  function submitRequest(request, sample) {
+    request.sample = undefined;
+    if (request.state !== state) { retire(request); return; }
+    postSample(request.state, request.id, sample, undefined, request.deadline)
+      .catch(() => {}).finally(() => retire(request));
   }
 
   // 提交页面观测，过大正文沿用 HTTP 上传预算。
-  function postSample(current, id, sample, receipt) {
+  function postSample(current, id, sample, receipt, deadline) {
     let payload = JSON.stringify(sample);
     if (encoder.encode(payload).length > 5 * 1024 * 1024) {
       if (sample.requestBody) sample.requestBody = tooLarge;
@@ -279,18 +319,18 @@
       payload = JSON.stringify(sample);
     }
     const fields = { token: current.token, id, payload };
-    if (!receipt) return postBridge("record", fields);
+    if (!receipt) return queueSample(current, "record", fields, deadline);
     const summary = { ...sample };
     if (summary.requestBody) summary.requestBody = tooLarge;
     if (summary.responseBody) summary.responseBody = tooLarge;
-    return postBridge("mockHit", { ...fields, receipt, summary: JSON.stringify(summary) });
+    return queueSample(current, "mockHit", { ...fields, receipt, summary: JSON.stringify(summary) }, deadline);
   }
 
 
   if (typeof originalFetch === "function") {
     // 在候选请求发送前决定是否 Mock，非候选走原生 fetch。
     globalThis.fetch = function (input, init) {
-      const current = state;
+      const current = state || startup;
       const run = () => Reflect.apply(originalFetch, this, arguments);
       if (!current) return run();
       const timestamp = Date.now();
@@ -412,7 +452,7 @@
     // 候选请求先在桥接器核验，真实链路最多执行一次。
     xhr.send = function (body) {
       if (xhrMocks.has(this)) throw new DOMException("Request already sent", "InvalidStateError");
-      const current = state;
+      const current = state || startup;
       const record = xhrRequests.get(this);
       if (!current || !record?.url || record.active) return Reflect.apply(send, this, arguments);
       let request;

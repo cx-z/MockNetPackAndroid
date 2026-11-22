@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1
+
+- 提前准备有效会话的 H5 配置，避免首次 WebView 安装后等待下一轮心跳。
+- 首次握手期间有界暂存 fetch/XHR；业务请求立即发送，晋升样本按会话起点过滤。初始正文限制 64 KiB，正常会话沿用 1 MiB 上限。
+- hello 原子读取 window、pending 和规则键的不可变快照，避免下载完成时被误判为 idle。
+- 页面顺序提交，Native 在处理完成后确认；满额时不消费样本 ID 或 Mock receipt，由容量通知恢复接纳，保持八个正文／八个摘要槽位。
+- 页面队列、超时和生命周期清理有明确边界，补充竞争、会话切换及确定性交错测试。实际失败后的自动重试策略不变。
+- 提供可复现的 Dokimo provider 兼容补丁；标准 SDK 保留 AndroidX WebKit。SDK、发布元数据和插件产物统一为 1.1.1。
+
 ## 1.1.0
 
 MockNetPack Android Debug SDK（`mocknetpack`）+ 构建期插桩插件（`mocknetpack-instrument`）。内网调试用，**release 产物不得包含**。

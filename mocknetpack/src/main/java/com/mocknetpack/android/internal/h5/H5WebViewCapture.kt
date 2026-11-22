@@ -7,7 +7,6 @@ import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.mocknetpack.android.MockNetPack
 import com.mocknetpack.android.R
 import com.mocknetpack.android.TrafficEntry
 import com.mocknetpack.android.internal.capture.TrafficCaptureController
@@ -17,7 +16,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.WeakHashMap
@@ -40,8 +38,7 @@ internal object H5WebViewCapture {
 
     // WebView, reply proxies, partial messages and admission counters are UI-thread confined.
     private val views = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
-    private var pendingSamples = 0
-    private var pendingHitSummaries = 0
+    private val admission = H5SampleAdmission()
     private var scriptSource: String? = null
 
     fun install(view: WebView, includeNavigationDiagnostics: Boolean) {
@@ -152,6 +149,7 @@ internal object H5WebViewCapture {
         }
     }
 
+    /** Validates page identity and reserves capacity before consuming sample identities. */
     private fun receive(view: WebView, message: JSONObject, origin: String, proxy: JavaScriptReplyProxy) {
         val installation = installation(view) ?: return
         val document = message.optString("document")
@@ -161,12 +159,12 @@ internal object H5WebViewCapture {
             message.optString("credential") != installation.credential
         ) return
 
-        val active = H5RuleController.window()
         if (kind == "hello") {
-            hello(installation, document, origin, proxy, rpc, active, message.optBoolean("restored"))
+            hello(installation, document, origin, proxy, rpc, H5RuleController.handshakeState(), message.optBoolean("restored"))
             return
         }
 
+        val active = H5RuleController.window()
         val page = installation.page ?: return
         if (page.document != document || page.sourceOrigin != origin || page.proxy !== proxy) return
         if (active == null || page.window !== active || message.optString("token") != page.token) {
@@ -178,26 +176,35 @@ internal object H5WebViewCapture {
             "record", "mockHit" -> {
                 val payload = H5BridgeTransport.payload(page, message, rpc) ?: return
                 val id = message.optInt("id")
-                if (kind == "mockHit") {
-                    val receipt = page.takeReceipt(message)
-                    if (receipt != null && page.accept(id)) {
-                        enqueue(payload, active, receipt, message.optString("summary"), installation.navigation?.capture)
-                    }
-                } else if (page.accept(id)) {
-                    enqueue(payload, active, null, "", installation.navigation?.capture)
+                val summary = message.optString("summary")
+                val slot = admission.reserve(kind == "mockHit", summary.length)
+                if (slot == null) {
+                    H5BridgeTransport.reply(page, rpc, JSONObject().put("busy", true)
+                        .put("capacity", admission.revision))
+                    return
                 }
-                H5BridgeTransport.reply(page, rpc, null)
+                val receipt = if (kind == "mockHit") page.takeReceipt(message) else null
+                if ((kind == "mockHit" && receipt == null) || !page.accept(id)) {
+                    admission.release(slot)
+                    H5BridgeTransport.reply(page, rpc, JSONObject().put("accepted", false))
+                    notifyCapacity()
+                    return
+                }
+                enqueue(payload, active, receipt, summary, installation.navigation?.capture, slot) { accepted ->
+                    runCatching { H5BridgeTransport.reply(page, rpc, JSONObject().put("accepted", accepted)) }
+                }
             }
         }
     }
 
+    /** Binds and replies using one immutable readiness snapshot, even if a download completes meanwhile. */
     private fun hello(
         installation: Installation,
         document: String,
         origin: String,
         proxy: JavaScriptReplyProxy,
         rpc: Long,
-        active: H5RuleController.Window?,
+        readiness: H5RuleController.HandshakeState,
         restored: Boolean,
     ) {
         val previous = installation.page
@@ -210,28 +217,24 @@ internal object H5WebViewCapture {
             if (installation.departedDocuments.size > 32) installation.departedDocuments.removeFirst()
             H5Page(document, origin, proxy).also { installation.page = it }
         }
-        page.bind(active)
-        val reply = JSONObject().put("limit", MockNetPack.BODY_LIMIT_BYTES)
-        if (active != null) {
-            reply.put("token", page.token)
-                .put("startedAt", active.startedAt)
-                .put("mockKeys", JSONArray(H5RuleController.keys(active)))
-        }
-        H5BridgeTransport.reply(page, rpc, reply)
+        page.bind(readiness.window)
+        H5BridgeTransport.reply(page, rpc, readiness.reply(page.token))
     }
 
+    /** Acknowledges processing on the UI thread; full budgets never acknowledge discarded payloads. */
     private fun enqueue(
         payload: String,
         window: H5RuleController.Window,
         receipt: H5Page.Receipt?,
         summary: String,
         navigation: H5NavigationCapture?,
+        slot: H5SampleAdmission.Slot,
+        completion: (Boolean) -> Unit,
     ) {
-        val useSummary = pendingSamples >= 8
-        if (useSummary && (receipt == null || pendingHitSummaries >= 8 || summary.length !in 1..65_536)) return
+        val useSummary = slot == H5SampleAdmission.Slot.SUMMARY
         val text = if (useSummary) summary else payload
-        if (useSummary) pendingHitSummaries++ else pendingSamples++
         worker.launch {
+            var accepted = false
             try {
                 if (H5RuleController.window() !== window || text.toByteArray(Charsets.UTF_8).size > H5BridgeTransport.MAX_PAYLOAD) return@launch
                 val sample = H5CaptureSample.fromPage(JSONObject(text), window) ?: return@launch
@@ -244,10 +247,26 @@ internal object H5WebViewCapture {
                 } else {
                     record(entry, window)
                 }
+                accepted = true
             } catch (_: Exception) {
                 // Sampling should never change the page or tear down the worker.
             } finally {
-                main.post { if (useSummary) pendingHitSummaries-- else pendingSamples-- }
+                main.post {
+                    admission.release(slot)
+                    completion(accepted)
+                    notifyCapacity()
+                }
+            }
+        }
+    }
+
+    /** Wakes retained page queues after capacity changes, including other WebViews' completions. */
+    private fun notifyCapacity() {
+        views.toList().mapNotNull(::installation).forEach { installed ->
+            val page = installed.page ?: return@forEach
+            runCatching {
+                page.proxy.postMessage(JSONObject().put("document", page.document)
+                    .put("capacity", admission.revision).toString())
             }
         }
     }

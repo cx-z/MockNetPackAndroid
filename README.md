@@ -2,7 +2,7 @@
 
 MockNetPack's Android debug SDK captures HTTP/HTTPS traffic through an OkHttp application interceptor, uploads it in batches, synchronizes device-scoped rules, and returns mock responses locally. No system proxy, VPN, or capture certificate is required.
 
-The project release version is **1.1.0**, as declared in `gradle.properties`, the repository tag, and the runtime `MockNetPack.VERSION` reported during registration.
+The project version is **1.1.1**, as declared in `gradle.properties` and runtime `MockNetPack.VERSION`. Local packaging does not publish the version to GitHub or JitPack.
 
 ## Platform requirements
 
@@ -32,11 +32,11 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    debugImplementation("com.github.cx-z:MockNetPackAndroid:1.1.0")
+    debugImplementation("com.github.cx-z:MockNetPackAndroid:1.1.1")
 }
 ```
 
-Preserve existing repository configuration instead of duplicating the entire block. The SDK publication includes transitive OkHttp, CameraX, ML Kit, Activity, and coroutine dependencies. Check the host's resolved OkHttp / AndroidX dependency versions during integration.
+The version tag must be published remotely before JitPack can resolve it. Preserve existing repository configuration instead of duplicating the entire block. The SDK publication includes transitive OkHttp, CameraX, ML Kit, Activity, and coroutine dependencies. Check the host's resolved OkHttp / AndroidX dependency versions during integration.
 
 ## Initialization, interception, and pairing
 
@@ -88,7 +88,7 @@ The `mocknetpack-instrument` Gradle plugin weaves `MockNetPack.installFromInstru
 
 ```groovy
 // app/build.gradle — in buildscript { dependencies { ... } }
-classpath files('libs/debug/mocknetpack-instrument-1.1.0-all.jar')
+classpath files('libs/debug/mocknetpack-instrument-1.1.1-all.jar')
 // after `apply plugin: 'com.android.application'`
 apply plugin: 'com.mocknetpack.android.instrument'
 ```
@@ -109,6 +109,14 @@ Behavior and safety:
 In a Debug build, call `MockNetPack.installH5Capture(webView)` on the UI thread before the first load. The Gradle plugin can install the same hook at a configured WebView setup method through `mocknetpack { h5WebViewSetup = 'com.example.BrowserActivity#initWebView' }`.
 
 The hook uses AndroidX WebKit document-start scripts and message listeners. It captures supported main-frame HTTP activity during an active session. Fetch and asynchronous XHR can use origin-scoped H5 Mock rules when the server advertises Android WebView support. Beacon, EventSource, navigation and resource events provide capture diagnostics.
+
+H5 configuration is prepared as soon as an active capture session is confirmed, before the first WebView is installed. Initial fetch/XHR observations are retained for up to 10 seconds, with at most 24 contexts and 64 KiB per body. Initial hello shares this ten-second grace period; it is not retried after failure. Only observations started within the confirmed capture window are promoted. Requests still in flight when promoted keep their normal network lifetime. Normal-session sampling uses the negotiated body limit (currently 1 MiB).
+
+Each page submits samples serially through a queue capped at 64 entries and 8 MiB of payload/summary UTF-16 character storage, including the in-flight entry. Native keeps its existing eight body/eight Mock-summary slots. A full budget returns `busy` without consuming the sample ID or receipt; the page waits for a capacity-version notification before requesting admission again. Final acknowledgments follow native processing, not mere message arrival. `accepted` does not guarantee server delivery. Idle, stop, navigation, expiry, invalid samples and actual RPC failures discard queued observations; failures and dropped upload batches are not retried. Discard reasons are logged once per reason in the page console. `pending` denotes only an in-flight compatibility download for the current capture generation. Hello obtains the window, pending flag and rule keys in one immutable snapshot, so a download completing before serialization cannot produce a false idle reply. Business requests proceed immediately, and initial observations are never replayed as Mock requests.
+
+### Dokimo dependency-compatible build
+
+The standard SDK uses AndroidX WebKit. `compat/dokimo-provider.patch` reproduces the existing Dokimo provider bridge without changing the capture fixes or public APIs. Apply this patch to a separate copy of the 1.1.1 source and run the same Gradle build and test commands. Package this variant with the `-provider` filename suffix; its Kotlin/coroutine baseline remains 1.8.10 / 1.6.4. The SDK and instrumentation JAR both report/build as 1.1.1. Checksums and the source variant identify the exact local artifact.
 
 ### HttpURLConnection and self-reported traffic
 
@@ -210,6 +218,7 @@ Run from the SDK repository root with JDK 17 and the Android SDK available:
 ```bash
 ./gradlew :mocknetpack:assembleDebug
 ./gradlew :mocknetpack:testDebugUnitTest
+node --test mocknetpack/src/test/js/h5-startup.test.cjs
 ```
 
 On macOS, you can set `JAVA_HOME` to Android Studio's bundled JDK, for example `/Applications/Android Studio.app/Contents/jbr/Contents/Home`; use your actual installation path. Verify camera pairing, business network capture, deployed-server session integration, and Release isolation in the host project.
