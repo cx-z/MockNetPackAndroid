@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2
+
+- 修复 gzip 等请求体主动关闭 sink 后，SDK 再次调用 `emit()` 引发 `IllegalStateException: closed` 的问题；仅在 tee 仍打开时补发缓冲。
+- 回归覆盖 gzip 与普通请求体关闭 sink，验证完整转发、采样及 gzip 尾部，保留原有长度和下游关闭行为。
+- SDK 运行时版本、Gradle 发布版本和插件产物版本统一为 1.1.2。
+
 ## 1.1.1
 
 - 提前准备有效会话的 H5 配置，避免首次 WebView 安装后等待下一轮心跳。

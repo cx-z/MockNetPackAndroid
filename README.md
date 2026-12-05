@@ -2,7 +2,7 @@
 
 MockNetPack's Android debug SDK captures HTTP/HTTPS traffic through an OkHttp application interceptor, uploads it in batches, synchronizes device-scoped rules, and returns mock responses locally. No system proxy, VPN, or capture certificate is required.
 
-The project version is **1.1.1**, as declared in `gradle.properties` and runtime `MockNetPack.VERSION`. Local packaging does not publish the version to GitHub or JitPack.
+The project version is **1.1.2**, as declared in `gradle.properties` and runtime `MockNetPack.VERSION`. Local packaging does not publish the version to GitHub or JitPack.
 
 ## Platform requirements
 
@@ -32,7 +32,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    debugImplementation("com.github.cx-z:MockNetPackAndroid:1.1.1")
+    debugImplementation("com.github.cx-z:MockNetPackAndroid:1.1.2")
 }
 ```
 
@@ -88,7 +88,7 @@ The `mocknetpack-instrument` Gradle plugin weaves `MockNetPack.installFromInstru
 
 ```groovy
 // app/build.gradle — in buildscript { dependencies { ... } }
-classpath files('libs/debug/mocknetpack-instrument-1.1.1-all.jar')
+classpath files('libs/debug/mocknetpack-instrument-1.1.2-all.jar')
 // after `apply plugin: 'com.android.application'`
 apply plugin: 'com.mocknetpack.android.instrument'
 ```
@@ -116,7 +116,17 @@ Each page submits samples serially through a queue capped at 64 entries and 8 Mi
 
 ### Dokimo dependency-compatible build
 
-The standard SDK uses AndroidX WebKit. `compat/dokimo-provider.patch` reproduces the existing Dokimo provider bridge without changing the capture fixes or public APIs. Apply this patch to a separate copy of the 1.1.1 source and run the same Gradle build and test commands. Package this variant with the `-provider` filename suffix; its Kotlin/coroutine baseline remains 1.8.10 / 1.6.4. The SDK and instrumentation JAR both report/build as 1.1.1. Checksums and the source variant identify the exact local artifact.
+The standard SDK uses AndroidX WebKit. `compat/dokimo-provider.patch` reproduces the existing Dokimo provider bridge without changing the capture fixes or public APIs. Apply this patch to a separate copy of the 1.1.2 source and run the same Gradle build and test commands. Package this variant with the `-provider` filename suffix; its Kotlin/coroutine baseline remains 1.8.10 / 1.6.4. The SDK and instrumentation JAR both report/build as 1.1.2. Checksums and the source variant identify the exact local artifact.
+
+### Request-body stream ownership
+
+The request tee delegates bytes, length and downstream closure to the original
+body. A body may close its supplied sink (for example, finishing a gzip stream).
+After the body returns, the tee emits buffered bytes only while it remains open:
+a successful close has already drained them, and must not be followed by another
+`emit()` on the closed buffer. Write/close failures still propagate. Regression tests cover
+closing gzip and plain bodies, original compressed bytes/sample, complete gzip
+footer, closure count, ordinary streaming, retries and capped sampling.
 
 ### HttpURLConnection and self-reported traffic
 

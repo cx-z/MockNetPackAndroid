@@ -4,6 +4,11 @@ import okhttp3.MediaType
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.BufferedSink
+import okio.ForwardingSink
+import okio.GzipSink
+import okio.GzipSource
+import okio.Okio
+import okio.Sink
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -113,5 +118,51 @@ class TeeRequestBodyTest {
         assertArrayEquals(payload, downstream.readByteArray())
         assertArrayEquals(payload.copyOf(1_048_576), tee.recordedBytes())
         assertEquals(payload.size.toLong(), tee.recordedSize())
+    }
+
+    @Test
+    fun `gzip body can close its supplied sink without a second emit`() {
+        val payload = "request gzip stream".repeat(3000).toByteArray()
+        val compressed = object : RequestBody() {
+            override fun contentType() = json
+            override fun contentLength() = -1L
+            override fun writeTo(sink: BufferedSink) {
+                // Closing gzip writes its footer and closes the supplied buffered sink.
+                val gzip = Okio.buffer(GzipSink(sink))
+                gzip.write(payload)
+                gzip.close()
+            }
+        }
+        val wire = Buffer()
+        var closes = 0
+        val downstream = Okio.buffer(object : ForwardingSink(wire) {
+            override fun close() { closes++; super.close() }
+        })
+        val tee = TeeRequestBody(compressed, 1024 * 1024)
+        tee.writeTo(downstream)
+        val sent = wire.clone().readByteArray()
+        assertEquals(-1L, tee.contentLength())
+        assertEquals(1, closes)
+        assertArrayEquals(sent, tee.recordedBytes())
+        assertEquals(sent.size.toLong(), tee.recordedSize())
+        assertArrayEquals(payload, Okio.buffer(GzipSource(wire)).readByteArray())
+    }
+
+    @Test
+    fun `uncompressed body may close the sink without changing its bytes`() {
+        val closing = object : RequestBody() {
+            override fun contentType() = json
+            override fun contentLength() = 5L
+            override fun writeTo(sink: BufferedSink) {
+                sink.writeUtf8("close")
+                sink.close()
+            }
+        }
+        val wire = Buffer()
+        val tee = TeeRequestBody(closing, 1024)
+        tee.writeTo(Okio.buffer(wire as Sink))
+        assertEquals(5L, tee.contentLength())
+        assertEquals("close", wire.readUtf8())
+        assertEquals("close", String(tee.recordedBytes()))
     }
 }

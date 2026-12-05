@@ -51,9 +51,11 @@ internal class TeeRequestBody(
         // 原 body 写到"抄写 sink"上：字节从这里流过，不在这里停留。
         val tee = Okio.buffer(TeeSink(sink, this))
         delegate.writeTo(tee)
-        // 把内层缓冲全部推到 tee（进而写到 OkHttp 的 sink），保证 body 字节先于
-        // 后续写入（chunk 终止符等）到达，顺序与未包装时一致。
-        tee.emit()
+        // body 可能主动关闭 tee（例如 gzip 为写出尾部而 close）；close 已写出缓冲，
+        // 此时再 emit 会抛 closed。仅在 tee 仍打开时补发缓冲，不接管下游的关闭行为。
+        if (tee.isOpen) {
+            tee.emit()
+        }
     }
 
     /// 已观测样本（≤ limit）。
